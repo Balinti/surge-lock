@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>SURGE LOCK</title>
+<meta name="description" content="Tap to flip sides on a dark spire, dodge color-coded surge waves, and survive the split.">
+<meta property="og:title" content="SURGE LOCK">
+<meta property="og:description" content="Every death is your fault. Every retry takes 0.5 seconds.">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;display:flex;justify-content:center;align-items:center;height:100vh;overflow:hidden;font-family:'Courier New',monospace}
+#wrap{position:relative;width:100%;max-width:420px;height:100vh;max-height:750px;display:flex;justify-content:center;align-items:center}
+canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ── CANVAS ──────────────────────────────────────────────────────────────────
+const wrap = document.getElementById('wrap');
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, DPR;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  const r = wrap.getBoundingClientRect();
+  W = Math.min(r.width, 420);
+  H = Math.min(r.height, 750);
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── PRNG ────────────────────────────────────────────────────────────────────
+function mulberry32(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const challengeScore = parseInt(params.get('challenge')) || 0;
+let seedVal = parseInt(params.get('seed')) || (Date.now() & 0xFFFFFF);
+let rng = mulberry32(seedVal);
+
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+const SPIRE_W   = 52;
+const PLAYER_R  = 10;
+const PY_FRAC   = 0.62;
+const SURGE_H   = 20;
+const MAX_SURGES = 3;
+const NEAR_PX   = 14;
+const BASE_SPD  = 210; // px/s at score 0
+const AMBER = { h: 38,  s: 100, l: 55 }; // right-threat
+const CYAN  = { h: 185, s: 100, l: 55 }; // left-threat
+
+// ── STATE ────────────────────────────────────────────────────────────────────
+let state = 'start'; // start | playing | gameover
+let score, hiScore = parseInt(localStorage.getItem('sl_hi') || '0');
+let mult, multTimer, consecutiveDodges, forksDodged, closeCalls;
+let milestones;
+
+// ── PLAYER ───────────────────────────────────────────────────────────────────
+const player = { side:'right', x:0, y:0, trail:[], flipTimer:0, nearMissTimer:0, pbShown:false };
+
+function spireL() { return W/2 - SPIRE_W/2; }
+function spireR() { return W/2 + SPIRE_W/2; }
+function playerX(side) {
+  return side === 'left' ? spireL() - PLAYER_R - 3 : spireR() + PLAYER_R + 3;
+}
+function initPlayer() {
+  player.side = 'right';
+  player.x = playerX('right');
+  player.y = H * PY_FRAC;
+  player.trail = [];
+  player.flipTimer = 0;
+  player.nearMissTimer = 0;
+  player.pbShown = false;
+}
+
+// ── SURGES ───────────────────────────────────────────────────────────────────
+let surges = [];
+let spawnTimer = 0;
+let spawnInterval = 2.2;
+
+function getSpeed() {
+  if (score < 11) return BASE_SPD;
+  if (score < 26) return BASE_SPD * 1.2;
+  if (score < 46) return BASE_SPD * 1.4;
+  if (score < 71) return BASE_SPD * 1.6;
+  return Math.min(BASE_SPD * 2.2, BASE_SPD * (1.6 + (score - 70) * 0.008));
+}
+
+function spawnSurge() {
+  if (surges.length >= MAX_SURGES) return;
+  const spd = getSpeed();
+  let type = 'single';
+  if (score >= 20) {
+    const fc = score < 26 ? 0.12 : score < 46 ? 0.25 : score < 71 ? 0.35 : 0.45;
+    if (rng() < fc) type = 'fork';
+  }
+  if (type === 'fork') {
+    surges.push({
+      type: 'fork', y: -SURGE_H, speed: spd,
+      splitY: H * 0.4, splitDone: false,
+      safeSide: rng() < 0.5 ? 'left' : 'right',
+      gapTimer: 0,
+      gapWindow: score < 26 ? 0.5 : score < 46 ? 0.35 : 0.2,
+      _scored: false, _nearMissHandled: false
+    });
+  } else {
+    const ghost = score >= 26 && rng() < (score < 46 ? 0.2 : score < 71 ? 0.35 : 0.45);
+    surges.push({
+      type: 'single',
+      side: rng() < 0.5 ? 'left' : 'right',
+      y: -SURGE_H, speed: spd,
+      ghost, opacity: ghost ? 0.3 : 1,
+      warnFlash: 0,
+      _scored: false, _nearMissHandled: false
+    });
+  }
+}
+
+// ── PARTICLES ────────────────────────────────────────────────────────────────
+let particles = [];
+function burst(x, y, count, hue, spd, life, sz) {
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2 + rng() * 0.4;
+    const s = spd * (0.5 + rng() * 1.0);
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s, life, maxLife: life,
+                     sz: sz * (0.4 + rng() * 0.9), hue });
+  }
+}
+
+// ── TEXT POPS ────────────────────────────────────────────────────────────────
+let textPops = [];
+function pop(text, x, y, color) {
+  textPops.push({ text, x, y, color, age: 0, life: 0.85 });
+}
+
+// ── SCREEN SHAKE ─────────────────────────────────────────────────────────────
+let shake = { timer: 0, mag: 0 };
+function trigShake(mag, frames) { shake.mag = mag; shake.timer = frames; }
+
+// ── FREEZE ───────────────────────────────────────────────────────────────────
+let freezeFrames = 0;
+
+// ── HEX GRID ─────────────────────────────────────────────────────────────────
+let hexTime = 0;
+const HEX_LAYERS = [
+  { scale: 1.0, drift: 7  },
+  { scale: 1.7, drift: 13 },
+  { scale: 2.5, drift: 21 },
+];
+
+// ── DEATH / GAMEOVER ─────────────────────────────────────────────────────────
+let deathTimer = 0, deathSide = 'right';
+let goAlpha = 0, goDwell = 0;
+const GO_DWELL = 2.3;
+
+// ── COLLISION ────────────────────────────────────────────────────────────────
+function collides(s) {
+  if (s.ghost) return false;
+  const py = player.y, px = player.x;
+  const sl = spireL(), sr = spireR();
+  const inY = py >= s.y - PLAYER_R && py <= s.y + SURGE_H + PLAYER_R;
+  if (!inY) return false;
+  if (s.type === 'single') {
+    return (s.side === 'left' && px < sl) || (s.side === 'right' && px > sr);
+  }
+  if (s.type === 'fork' && s.splitDone) {
+    const danger = s.safeSide === 'left' ? 'right' : 'left';
+    return (danger === 'left' && px < sl) || (danger === 'right' && px > sr);
+  }
+  return false;
+}
+
+function nearMiss(s) {
+  if (s.ghost || s._nearMissHandled) return false;
+  const py = player.y, px = player.x;
+  const sl = spireL(), sr = spireR();
+  // surge just passed player Y and player is on safe side
+  if (s.type === 'single') {
+    const justPast = s.y > py + PLAYER_R && s.y < py + PLAYER_R + NEAR_PX + SURGE_H;
+    if (!justPast) return false;
+    return (s.side === 'right' && px < sl) || (s.side === 'left' && px > sr);
+  }
+  return false;
+}
+
+// ── INPUT ─────────────────────────────────────────────────────────────────────
+let tapX = 0, tapY = 0;
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  tapX = (e.clientX - r.left) / (r.width / W);
+  tapY = (e.clientY - r.top)  / (r.height / H);
+  handleTap();
+});
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); tapX = W/2; tapY = H/2; handleTap(); }
+});
+
+function handleTap() {
+  if (state === 'start') { startGame(); return; }
+  if (state === 'gameover') {
+    if (goDwell >= GO_DWELL) {
+      // Check share button areas
+      const shareY  = H * 0.720;
+      const challY  = H * 0.775;
+      if (Math.abs(tapY - shareY) < 22)  { doShare(false); return; }
+      if (Math.abs(tapY - challY) < 22)  { doShare(true);  return; }
+      startGame();
+    }
+    return;
+  }
+  if (state === 'playing') flipPlayer();
+}
+
+function flipPlayer() {
+  const from = player.side;
+  player.side = from === 'left' ? 'right' : 'left';
+  player.x = playerX(player.side);
+  player.flipTimer = 0.16;
+  // flip sparks ejected opposite direction
+  burst(playerX(from), player.y, 4, from === 'left' ? CYAN.h : AMBER.h, 170, 0.35, 4);
+}
+
+// ── SHARE ─────────────────────────────────────────────────────────────────────
+function doShare(isChallenge) {
+  const base = `${location.origin}${location.pathname}`;
+  const url  = isChallenge
+    ? `${base}?challenge=${score}&seed=${seedVal}`
+    : `${base}?seed=${seedVal}`;
+  const text = isChallenge
+    ? `Can you beat ${score} on SURGE LOCK? The Fork is brutal.\n${url}`
+    : `I survived to ${score} on SURGE LOCK. The Fork got me.\n${url}`;
+  if (navigator.share) {
+    navigator.share({ title: 'SURGE LOCK', text, url }).catch(() => {});
+  } else {
+    navigator.clipboard?.writeText(text);
+    pop('COPIED!', W/2, H * 0.65, '#00FFAA');
+  }
+}
+
+// ── GAME INIT ──────────────────────────────────────────────────────────────────
+function startGame() {
+  state = 'playing';
+  score = 0; mult = 1; multTimer = 0;
+  consecutiveDodges = 0; forksDodged = 0; closeCalls = 0;
+  milestones = {};
+  surges = []; particles = []; textPops = [];
+  spawnTimer = 0; spawnInterval = 2.2;
+  hexTime = 0; freezeFrames = 0;
+  deathTimer = 0; goAlpha = 0; goDwell = 0;
+  shake.timer = 0;
+  rng = mulberry32(seedVal);
+  initPlayer();
+  spawnSurge(); // pre-warm first surge
+}
+
+// ── UPDATE ────────────────────────────────────────────────────────────────────
+let lastTs = 0;
+function update(ts) {
+  const dt = Math.min((ts - lastTs) / 1000, 0.05);
+  lastTs = ts;
+
+  if (freezeFrames > 0) { freezeFrames--; draw(); requestAnimationFrame(update); return; }
+
+  hexTime += dt;
+
+  if (state === 'start') {
+    tickParticles(dt); tickPops(dt);
+    draw(); requestAnimationFrame(update); return;
+  }
+  if (state === 'gameover') {
+    goAlpha  = Math.min(1, goAlpha + dt * 3.5);
+    goDwell += dt;
+    deathTimer += dt;
+    tickParticles(dt); tickPops(dt);
+    draw(); requestAnimationFrame(update); return;
+  }
+
+  // ── PLAYING ──
+  multTimer = Math.max(0, multTimer - dt);
+  if (player.flipTimer > 0)     player.flipTimer     = Math.max(0, player.flipTimer - dt);
+  if (player.nearMissTimer > 0) player.nearMissTimer = Math.max(0, player.nearMissTimer - dt);
+
+  // Trail
+  player.trail.unshift({ x: player.x, y: player.y, age: 0 });
+  if (player.trail.length > 7) player.trail.pop();
+  player.trail.forEach(t => t.age += dt);
+  player.trail = player.trail.filter(t => t.age < 0.22);
+
+  // Spawn
+  spawnTimer += dt;
+  if (spawnTimer >= spawnInterval) {
+    spawnTimer = 0;
+    spawnInterval = Math.max(0.95, 2.2 - score * 0.014);
+    spawnSurge();
+  }
+
+  // Surges
+  let died = false, diedHue = AMBER.h;
+  for (let i = surges.length - 1; i >= 0; i--) {
+    const s = surges[i];
+    s.y += s.speed * dt;
+    s.warnFlash = (s.warnFlash || 0) + dt;
+
+    if (s.type === 'fork' && !s.splitDone && s.y >= s.splitY) {
+      s.splitDone = true;
+      s.gapTimer = 0;
+      burst(W/2, s.y + SURGE_H/2, 18, 55, 260, 0.4, 4);
+      pop('FORK!', W/2, s.y - 18, '#ffffff');
+    }
+    if (s.type === 'fork' && s.splitDone) s.gapTimer += dt;
+
+    // Collision
+    if (!died && collides(s)) {
+      died = true;
+      if (s.type === 'fork') {
+        diedHue = s.safeSide === 'left' ? AMBER.h : CYAN.h;
+      } else {
+        diedHue = s.side === 'left' ? CYAN.h : AMBER.h;
+      }
+    }
+
+    // Near-miss
+    if (!died && nearMiss(s)) {
+      s._nearMissHandled = true;
+      player.nearMissTimer = 0.55;
+      freezeFrames = 8;
+      burst(player.x, player.y, 14, 50, 230, 0.55, 5);
+      pop('CLOSE!', player.x, player.y - 32, '#FFD700');
+      closeCalls++;
+      if (mult < 5) { mult++; multTimer = 1.5; }
+      score++;
+    }
+
+    // Score when surge clears player
+    if (!s._scored && s.y > player.y + PLAYER_R + 8) {
+      s._scored = true;
+      if (!s.ghost) {
+        score++;
+        consecutiveDodges++;
+        if (consecutiveDodges % 5 === 0 && mult < 5) {
+          mult++;
+          multTimer = 1.5;
+          pop(`×${mult} STREAK`, W/2, player.y - 55, '#FFD700');
+        }
+      }
+      if (s.type === 'fork' && s.splitDone) {
+        forksDodged++;
+        pop('FORK DODGED', W/2, player.y - 68, '#ffffff');
+      }
+    }
+
+    if (s.y > H + 50) surges.splice(i, 1);
+  }
+
+  if (died) {
+    state = 'gameover';
+    deathSide = player.side;
+    burst(player.x, player.y, 22, diedHue, 320, 1.0, 7);
+    trigShake(6, 4);
+    if (score > hiScore) { hiScore = score; localStorage.setItem('sl_hi', hiScore); }
+    return;
+  }
+
+  // PB proximity
+  if (!player.pbShown && hiScore > 0 && score >= hiScore - 5 && score < hiScore) {
+    player.pbShown = true;
+    pop('PB CLOSE!', W/2, player.y - 70, '#00FFAA');
+  }
+
+  // Milestones
+  const mNames = { 25: 'PURPLE ZONE', 50: 'RED ZONE', 75: 'DANGER ZONE' };
+  if (mNames[score] && !milestones[score]) {
+    milestones[score] = true;
+    pop(mNames[score] + ' UNLOCKED', W/2, H * 0.28, '#CF9FFF');
+  }
+
+  tickParticles(dt); tickPops(dt);
+  draw();
+  requestAnimationFrame(update);
+}
+
+function tickParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x  += p.vx * dt;
+    p.y  += p.vy * dt;
+    p.vy += 110 * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+function tickPops(dt) {
+  for (let i = textPops.length - 1; i >= 0; i--) {
+    const t = textPops[i];
+    t.age += dt;
+    t.y   -= 38 * dt;
+    if (t.age >= t.life) textPops.splice(i, 1);
+  }
+}
+
+// ── DRAW ──────────────────────────────────────────────────────────────────────
+function draw() {
+  let sx = 0, sy = 0;
+  if (shake.timer > 0) {
+    sx = (rng() * 2 - 1) * shake.mag;
+    sy = (rng() * 2 - 1) * shake.mag;
+    shake.timer--;
+  }
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.fillStyle = '#040408';
+  ctx.fillRect(-8, -8, W + 16, H + 16);
+  drawHex();
+  if (state === 'start')    { drawSpire(); drawStart(); }
+  else if (state === 'playing') { drawSpire(); drawSurges(); drawPlayer(); drawParticles(); drawPops(); drawHUD(); }
+  else                          { drawSpire(); drawSurges(); drawPlayer(); drawParticles(); drawPops(); drawHUD(); drawGameOver(); }
+  ctx.restore();
+}
+
+// ── HEX GRID ──────────────────────────────────────────────────────────────────
+function drawHex() {
+  const base_h  = score >= 75 ? 0   : score >= 50 ? 270 : score >= 25 ? 240 : 220;
+  const base_s  = score >= 75 ? 60  : score >= 50 ? 50  : score >= 25 ? 40  : 20;
+  const base_l  = score >= 75 ? 30  : score >= 50 ? 30  : score >= 25 ? 25  : 18;
+  const alphas  = [0.18, 0.09, 0.05];
+  HEX_LAYERS.forEach((layer, li) => {
+    const R = 22 * layer.scale;
+    const rowH = R * Math.sqrt(3);
+    const cols = Math.ceil(W / (R * 1.5)) + 3;
+    const rows = Math.ceil(H / rowH) + 3;
+    const dy = (hexTime * layer.drift) % rowH;
+    ctx.strokeStyle = `hsla(${base_h},${base_s}%,${base_l}%,${alphas[li]})`;
+    ctx.lineWidth = 0.7;
+    for (let row = -1; row < rows; row++) {
+      for (let col = -1; col < cols; col++) {
+        const cx = col * R * 1.5 + (row % 2) * R * 0.75;
+        const cy = row * rowH + dy;
+        ctx.beginPath();
+        for (let k = 0; k < 6; k++) {
+          const a = (Math.PI / 3) * k - Math.PI / 6;
+          const hx = cx + R * 0.9 * Math.cos(a);
+          const hy = cy + R * 0.9 * Math.sin(a);
+          k === 0 ? ctx.moveTo(hx, hy) : ctx.lineTo(hx, hy);
+        }
+        ctx.closePath(); ctx.stroke();
+      }
+    }
+  });
+}
+
+// ── SPIRE ─────────────────────────────────────────────────────────────────────
+function drawSpire() {
+  const sl = spireL(), sr = spireR();
+  const glow = Math.min(1, (mult - 1) / 4);
+  ctx.fillStyle = '#080812';
+  ctx.fillRect(sl, 0, SPIRE_W, H);
+  // Left edge glow
+  let g = ctx.createLinearGradient(sl - 5, 0, sl + 10, 0);
+  g.addColorStop(0, `rgba(160,160,255,${0.15 + glow * 0.75})`);
+  g.addColorStop(1, 'rgba(160,160,255,0)');
+  ctx.fillStyle = g; ctx.fillRect(sl - 5, 0, 15, H);
+  // Right edge glow
+  g = ctx.createLinearGradient(sr + 5, 0, sr - 10, 0);
+  g.addColorStop(0, `rgba(160,160,255,${0.15 + glow * 0.75})`);
+  g.addColorStop(1, 'rgba(160,160,255,0)');
+  ctx.fillStyle = g; ctx.fillRect(sr - 10, 0, 15, H);
+}
+
+// ── SURGES ────────────────────────────────────────────────────────────────────
+function drawSurges() {
+  const sl = spireL(), sr = spireR();
+  surges.forEach(s => {
+    if (s.type === 'single') {
+      const c = s.side === 'left' ? CYAN : AMBER;
+      const x = s.side === 'left' ? 0 : sr;
+      const w = s.side === 'left' ? sl : W - sr;
+      const a = s.ghost ? 0.3 : 1;
+      // Warn pulse behind surge
+      if (!s.ghost) {
+        const warnA = 0.08 * (Math.sin(s.warnFlash * 8) * 0.5 + 0.5);
+        ctx.fillStyle = `hsla(${c.h},${c.s}%,${c.l}%,${warnA})`;
+        ctx.fillRect(x, 0, w, s.y);
+      }
+      // Bar gradient (leading edge = inner edge, brighter)
+      const g = ctx.createLinearGradient(
+        s.side === 'left' ? sl : sr,  s.y,
+        s.side === 'left' ? 0  : W,   s.y
+      );
+      g.addColorStop(0,   `hsla(${c.h},${c.s}%,${c.l + 18}%,${a})`);
+      g.addColorStop(0.25,`hsla(${c.h},${c.s}%,${c.l}%,${a})`);
+      g.addColorStop(1,   `hsla(${c.h},${c.s}%,${c.l - 12}%,${a * 0.7})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(x, s.y, w, SURGE_H);
+      // Inner edge flare
+      const ex = s.side === 'left' ? sl - 3 : sr - 3;
+      const eg = ctx.createLinearGradient(ex, 0, ex + 14, 0);
+      eg.addColorStop(0, `hsla(${c.h},100%,80%,${a * 0.55})`);
+      eg.addColorStop(1, `hsla(${c.h},100%,80%,0)`);
+      ctx.fillStyle = eg;
+      ctx.fillRect(s.side === 'left' ? sl - 3 : sr - 3, s.y, 14, SURGE_H);
+
+    } else {
+      // FORK surge
+      if (!s.splitDone) {
+        // Full-width approach bar: cyan left half, white center, amber right half
+        const g = ctx.createLinearGradient(0, s.y, W, s.y);
+        g.addColorStop(0,    `hsla(${CYAN.h},100%,60%,0.95)`);
+        g.addColorStop(0.42, `rgba(255,255,255,0.97)`);
+        g.addColorStop(0.58, `rgba(255,255,255,0.97)`);
+        g.addColorStop(1,    `hsla(${AMBER.h},100%,60%,0.95)`);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, s.y, W, SURGE_H);
+      } else {
+        // Split into left (cyan) and right (amber)
+        const safeLeft  = s.safeSide === 'left';
+        const lAlpha    = safeLeft ? 0.22 : 1.0;
+        const rAlpha    = safeLeft ? 1.0  : 0.22;
+
+        // Left bar (CYAN)
+        const lg = ctx.createLinearGradient(sl, s.y, 0, s.y);
+        lg.addColorStop(0, `hsla(${CYAN.h},100%,68%,${lAlpha})`);
+        lg.addColorStop(1, `hsla(${CYAN.h},100%,50%,${lAlpha * 0.75})`);
+        ctx.fillStyle = lg;
+        ctx.fillRect(0, s.y, sl, SURGE_H);
+
+        // Right bar (AMBER)
+        const rg = ctx.createLinearGradient(sr, s.y, W, s.y);
+        rg.addColorStop(0, `hsla(${AMBER.h},100%,68%,${rAlpha})`);
+        rg.addColorStop(1, `hsla(${AMBER.h},100%,50%,${rAlpha * 0.75})`);
+        ctx.fillStyle = rg;
+        ctx.fillRect(sr, s.y, W - sr, SURGE_H);
+
+        // Center gap pulse (fades over gapWindow)
+        const gapAlpha = Math.max(0, (1 - s.gapTimer / s.gapWindow)) * 0.9;
+        if (gapAlpha > 0) {
+          ctx.fillStyle = `rgba(255,255,255,${gapAlpha})`;
+          ctx.fillRect(sl, s.y, SPIRE_W, SURGE_H);
+        }
+      }
+    }
+  });
+}
+
+// ── PLAYER ────────────────────────────────────────────────────────────────────
+function drawPlayer() {
+  // Trail: fade cyan→transparent
+  player.trail.forEach((t, i) => {
+    const a = (1 - t.age / 0.22) * 0.45;
+    const r = PLAYER_R * (0.25 + (1 - t.age / 0.22) * 0.5);
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${185 + i * 8},90%,68%,${a})`;
+    ctx.fill();
+  });
+
+  const ft = player.flipTimer;
+  const sx = ft > 0 ? 1 + ft * 3.0 : 1;
+  const sy2 = ft > 0 ? Math.max(0.3, 1 - ft * 1.5) : 1;
+
+  ctx.save();
+  ctx.translate(player.x, player.y);
+  ctx.scale(sx, sy2);
+
+  // Near-miss gold halo ring (expands outward)
+  if (player.nearMissTimer > 0) {
+    const progress = 1 - player.nearMissTimer / 0.55;
+    const hr = PLAYER_R * 1.5 + progress * PLAYER_R * 5;
+    const ha = player.nearMissTimer * 1.8;
+    ctx.beginPath();
+    ctx.arc(0, 0, hr, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,215,0,${ha})`;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  }
+
+  // Outer radial glow
+  const grd = ctx.createRadialGradient(0, 0, 0, 0, 0, PLAYER_R * 2.8);
+  grd.addColorStop(0,   'rgba(255,255,255,0.95)');
+  grd.addColorStop(0.35,'rgba(210,245,255,0.55)');
+  grd.addColorStop(1,   'rgba(180,230,255,0)');
+  ctx.beginPath();
+  ctx.arc(0, 0, PLAYER_R * 2.8, 0, Math.PI * 2);
+  ctx.fillStyle = grd;
+  ctx.fill();
+
+  // Core white-hot
+  ctx.beginPath();
+  ctx.arc(0, 0, PLAYER_R, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ── PARTICLES DRAW ────────────────────────────────────────────────────────────
+function drawParticles() {
+  particles.forEach(p => {
+    const a = Math.max(0, p.life / p.maxLife);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.sz, 0, Math.PI * 2);
+    ctx.fillStyle = `hsla(${p.hue},82%,65%,${a})`;
+    ctx.fill();
+  });
+}
+
+// ── TEXT POPS DRAW ────────────────────────────────────────────────────────────
+function drawPops() {
+  textPops.forEach(t => {
+    const fin  = Math.min(1, t.age / 0.15);
+    const fout = Math.max(0, 1 - (t.age - (t.life - 0.4)) / 0.4);
+    const a = Math.min(fin, fout);
+    if (a <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${Math.round(H * 0.038)}px 'Courier New'`;
+    ctx.fillStyle = t.color;
+    ctx.fillText(t.text, t.x, t.y);
+    ctx.restore();
+  });
+}
+
+// ── HUD ───────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  // Score
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  ctx.font = `bold ${Math.round(H * 0.075)}px 'Courier New'`;
+  ctx.fillText(score, W/2, H * 0.1);
+
+  // Challenge target
+  if (challengeScore > 0 && score < challengeScore) {
+    ctx.font = `${Math.round(H * 0.034)}px 'Courier New'`;
+    ctx.fillStyle = 'rgba(255,140,40,0.78)';
+    ctx.fillText(`BEAT ${challengeScore}`, W/2, H * 0.15);
+  }
+
+  // Multiplier (bottom-right)
+  if (mult > 1) {
+    const pulse = multTimer > 0 ? 1 + multTimer * 0.28 : 1;
+    ctx.save();
+    ctx.translate(W - 18, H - 28);
+    ctx.scale(pulse, pulse);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#FFD700';
+    ctx.font = `bold ${Math.round(H * 0.046)}px 'Courier New'`;
+    ctx.fillText(`×${mult}`, 0, 0);
+    ctx.restore();
+  }
+
+  // PB proximity
+  if (hiScore > 0 && score >= hiScore - 5 && score < hiScore) {
+    const pa = 0.5 + 0.5 * Math.sin(Date.now() / 200);
+    ctx.fillStyle = `rgba(0,255,170,${pa})`;
+    ctx.font = `${Math.round(H * 0.028)}px 'Courier New'`;
+    ctx.fillText('▲ PB CLOSE', W/2, H * 0.17);
+  }
+}
+
+// ── START SCREEN ──────────────────────────────────────────────────────────────
+function drawStart() {
+  ctx.textAlign = 'center';
+
+  if (challengeScore > 0) {
+    ctx.font = `bold ${Math.round(H * 0.038)}px 'Courier New'`;
+    ctx.fillStyle = `rgba(255,140,40,0.92)`;
+    ctx.fillText(`CHALLENGE: BEAT ${challengeScore}`, W/2, H * 0.15);
+  }
+
+  ctx.font = `bold ${Math.round(H * 0.10)}px 'Courier New'`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('SURGE', W/2, H * 0.31);
+  ctx.fillStyle = `hsl(${AMBER.h},100%,60%)`;
+  ctx.fillText('LOCK', W/2, H * 0.43);
+
+  ctx.font = `${Math.round(H * 0.032)}px 'Courier New'`;
+  ctx.fillStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillText('one tap  ·  flip sides  ·  survive', W/2, H * 0.54);
+
+  // Color legend
+  ctx.font = `${Math.round(H * 0.030)}px 'Courier New'`;
+  ctx.fillStyle = `hsl(${CYAN.h},100%,60%)`;
+  ctx.fillText('◀  CYAN  =  LEFT THREAT', W/2, H * 0.65);
+  ctx.fillStyle = `hsl(${AMBER.h},100%,60%)`;
+  ctx.fillText('AMBER  =  RIGHT THREAT  ▶', W/2, H * 0.71);
+
+  // Tap prompt
+  const pa = 0.55 + 0.45 * Math.sin(Date.now() / 500);
+  ctx.save();
+  ctx.globalAlpha = pa;
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `bold ${Math.round(H * 0.052)}px 'Courier New'`;
+  ctx.fillText('TAP TO START', W/2, H * 0.87);
+  ctx.restore();
+
+  if (hiScore > 0) {
+    ctx.font = `${Math.round(H * 0.030)}px 'Courier New'`;
+    ctx.fillStyle = 'rgba(255,215,0,0.75)';
+    ctx.fillText(`BEST: ${hiScore}`, W/2, H * 0.935);
+  }
+}
+
+// ── GAME OVER ─────────────────────────────────────────────────────────────────
+function drawGameOver() {
+  // Side flash
+  if (deathTimer < 0.55) {
+    const fa = Math.max(0, 0.75 - deathTimer * 1.4);
+    const hue = deathSide === 'right' ? AMBER.h : CYAN.h;
+    const x   = deathSide === 'right' ? spireR() : 0;
+    const w   = W / 2 - SPIRE_W / 2;
+    ctx.fillStyle = `hsla(${hue},100%,60%,${fa})`;
+    ctx.fillRect(x, 0, w, H);
+    // Spire crack
+    if (fa > 0.1) {
+      ctx.strokeStyle = `rgba(255,255,255,${fa * 1.4})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(W/2, 0);
+      ctx.lineTo(W/2 - 6, H * 0.28);
+      ctx.lineTo(W/2 + 4, H * 0.50);
+      ctx.lineTo(W/2 - 3, H);
+      ctx.stroke();
+    }
+  }
+
+  // Overlay
+  ctx.save();
+  ctx.globalAlpha = goAlpha;
+  ctx.fillStyle = 'rgba(4,4,10,0.90)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+
+  // Title small
+  ctx.font = `${Math.round(H * 0.033)}px 'Courier New'`;
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.fillText('SURGE LOCK', W/2, H * 0.13);
+
+  // Final score
+  ctx.font = `bold ${Math.round(H * 0.165)}px 'Courier New'`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(score, W/2, H * 0.38);
+
+  // Best
+  ctx.font = `${Math.round(H * 0.038)}px 'Courier New'`;
+  if (score >= hiScore && score > 0) {
+    ctx.fillStyle = '#FFD700';
+    ctx.fillText('★ NEW BEST!', W/2, H * 0.47);
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.50)';
+    ctx.fillText(`BEST: ${hiScore}`, W/2, H * 0.47);
+  }
+
+  // Run stats
+  ctx.font = `${Math.round(H * 0.031)}px 'Courier New'`;
+  ctx.fillStyle = 'rgba(255,255,255,0.68)';
+  let statsY = H * 0.555;
+  if (forksDodged > 0) { ctx.fillText(`FORK DODGED ×${forksDodged}`, W/2, statsY); statsY += H * 0.052; }
+  if (closeCalls  > 0) { ctx.fillText(`CLOSE! ×${closeCalls}`,        W/2, statsY); }
+
+  // Buttons (appear after 0.6× dwell)
+  if (goDwell >= GO_DWELL * 0.55) {
+    const bAlpha = Math.min(1, (goDwell - GO_DWELL * 0.55) * 4);
+    ctx.save(); ctx.globalAlpha *= bAlpha;
+    ctx.font = `${Math.round(H * 0.035)}px 'Courier New'`;
+    ctx.fillStyle = '#FFD700';
+    ctx.fillText('[ SHARE SCORE ]',       W/2, H * 0.720);
+    ctx.fillText('[ CHALLENGE A FRIEND ]',W/2, H * 0.775);
+    ctx.restore();
+  }
+
+  // Tap to retry (after full dwell)
+  if (goDwell >= GO_DWELL) {
+    const pa = 0.55 + 0.45 * Math.sin(Date.now() / 480);
+    ctx.save();
+    ctx.globalAlpha *= pa;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold ${Math.round(H * 0.052)}px 'Courier New'`;
+    ctx.fillText('TAP TO RETRY', W/2, H * 0.905);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+// ── BOOT ──────────────────────────────────────────────────────────────────────
+requestAnimationFrame(ts => { lastTs = ts; update(ts); });
+</script>
+</body>
+</html>
